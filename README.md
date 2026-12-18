@@ -54,7 +54,7 @@ The host packages `@deepseek-ai/dsh-tools` and `@deepseek-ai/schemastery` are de
 
 ## Configuration
 
-The package is loaded as a DSH plugin through its cordis.patch.yml bundle entry. Set identityFile to the SSH private key and adjust host, user, port, and bounded timeout/size limits. The default endpoint is la2.zmal.top:20022 for user zmal.
+The package is loaded as a DSH plugin through its cordis.patch.yml bundle entry. Set identityFile to the SSH private key and adjust host, user, port, and bounded timeout/size limits. The default endpoint is 127.0.0.1:20022 for user zmal (the local frps forward).
 
 - `approvalMode`: `"session"` (default) prompts once per approval class per host session; `"call"` prompts for every call.
 - `pythonCandidates`: ordered interpreter probe for `windows_py`, default `["py -3.14","py -3","python","python3"]`. Each entry is a command name with an optional version argument; the first one that prints `Python <version>` wins, so the unusable Microsoft Store aliases are skipped.

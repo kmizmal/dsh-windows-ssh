@@ -4,7 +4,7 @@ import { createService, sessionId, OPERATIONS } from './lib/service.mjs';
 export const name='dsh-windows-ssh';
 export const inject=['tools'];
 export const Config=z.object({
-  host:z.string().default('la2.zmal.top'), user:z.string().default('zmal'), port:z.natural().min(1).max(65535).default(20022),
+  host:z.string().default('127.0.0.1'), user:z.string().default('zmal'), port:z.natural().min(1).max(65535).default(20022),
   identityFile:z.string(), sshBinary:z.string().default('ssh'), connectTimeoutSeconds:z.natural().min(1).max(120).default(10),
   timeoutMs:z.natural().min(1).max(600000).default(30000),maxTimeoutMs:z.natural().min(1).max(600000).default(600000),
   maxReadBytes:z.natural().min(1024).max(1048576).default(262144),maxOutputBytes:z.natural().min(65536).max(8388608).default(1048576),

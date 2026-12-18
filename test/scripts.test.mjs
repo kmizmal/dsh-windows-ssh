@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { buildOperation } from '../lib/scripts.mjs';
@@ -90,6 +90,130 @@ test('line ranges, UTF16BE, missing version and failed upload cleanup', {skip:!p
   assert.equal(run('replace',{path,oldString:'a',newString:'z',expectedVersion:r.version,encoding:'utf16be'}).ok,true);
   assert.deepEqual(readFileSync(path),Buffer.from([254,255,0,122,0,13,0,10,0,98]));
 }));
+// ---- write creates its destination directory on demand (2026-11-17) ----
+// A write used to stage its temp file beside a destination directory that might not exist yet,
+// so the framework's own DirectoryNotFoundException reached the catch with no "CODE: " prefix and
+// was reported as a bare IO_ERROR. These tests pin the four behaviours that must hold: the common
+// case now just works, a refusal to create the directory carries its own code, a genuine I/O
+// failure still says IO_ERROR, and an existing directory changes nothing.
+test('write creates the missing destination directory and lands the bytes', {skip:!pwsh}, () => fixture((path,dir) => {
+  const deep = join(dir,'sub','deeper','f.txt');
+  const r = run('write',{path:deep,content:'nested 中文'});
+  assert.equal(r.ok,true,JSON.stringify(r));
+  assert.equal(existsSync(join(dir,'sub','deeper')),true,'the parent directory must be created');
+  assert.equal(run('read',{path:deep}).content,'nested 中文','the bytes must land, not just the directory');
+  // A second write into the now-existing directory must behave exactly as before.
+  assert.equal(run('write',{path:deep,content:'again'}).error.code,'ALREADY_EXISTS');
+  assert.equal(run('write',{path:deep,content:'again',overwrite:true}).ok,true);
+}));
+test('a genuine I/O failure in the destination still says IO_ERROR', {skip:!pwsh}, () => fixture((path,dir) => {
+  // A file standing where a directory is needed is an ordinary I/O failure, not a refusal: it must
+  // keep the generic code so the new DIR_* codes stay meaningful.
+  const blocker = join(dir,'blocker'); writeFileSync(blocker,'occupied');
+  const r = run('write',{path:join(blocker,'sub','f.txt'),content:'x'});
+  assert.equal(r.ok,false,'the write cannot succeed');
+  assert.equal(r.error.code,'IO_ERROR','an occupied path component is a real I/O failure, not a directory refusal');
+  // An illegal character in a component is likewise not a directory refusal.
+  const bad = run('write',{path:join(dir,'bad|name','f.txt'),content:'x'});
+  if (process.platform === 'win32') assert.equal(bad.error.code,'IO_ERROR','illegal characters stay IO_ERROR');
+}));
+test('the directory failure classification names refusals and misses', {skip:!pwsh}, () => {
+  // DirFailureCode decides which directory failures earn their own code. Exercised directly so the
+  // mapping is pinned even on a host whose session is too privileged to be refused (an elevated
+  // token is never denied, so a live ACL cannot demonstrate this).
+  const dir = mkdtempSync(join(tmpdir(),'classify-'));
+  try {
+    const source = readFileSync(new URL('../lib/remote-files.ps1', import.meta.url),'utf8');
+    const helper = source.match(/\$helperSource = @'\r?\n([\s\S]*?)\r?\n'@/)[1];
+    const probePath = join(dir,'probe.ps1');
+    writeFileSync(probePath,[
+      'Add-Type -TypeDefinition @\'',
+      helper,
+      '\'@',
+      'function Code($e) { $c = [DshRemoteFiles]::DirFailureCode($e); if ($null -eq $c) { "null" } else { $c } }',
+      '$r = [ordered]@{',
+      '  denied = (Code (New-Object System.UnauthorizedAccessException "denied"))',
+      '  security = (Code (New-Object System.Security.SecurityException "security"))',
+      '  missing = (Code (New-Object System.IO.DirectoryNotFoundException "missing"))',
+      '  pathlong = (Code (New-Object System.IO.PathTooLongException "too long"))',
+      '  other = (Code (New-Object System.IO.IOException "other"))',
+      '}',
+      '$r | ConvertTo-Json -Compress'
+    ].join('\n'));
+    const p = spawnSync('pwsh',['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',probePath],{encoding:'utf8',maxBuffer:8*1024*1024});
+    assert.equal(p.status,0,p.stderr+p.stdout);
+    const codes = JSON.parse(p.stdout.trim());
+    assert.equal(codes.denied,'DIR_CREATE_FAILED','a refused create must be distinguishable');
+    assert.equal(codes.security,'DIR_CREATE_FAILED');
+    assert.equal(codes.missing,'DIR_NOT_FOUND','a vanished path must say so');
+    assert.equal(codes.pathlong,'null','MAX_PATH stays an ordinary I/O failure');
+    assert.equal(codes.other,'null','an unclassified I/O failure stays IO_ERROR');
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+test('writing into an existing directory is unchanged', {skip:!pwsh}, () => fixture((path,dir) => {
+  assert.equal(run('write',{path,content:'first'}).ok,true);
+  const version = run('read',{path}).version;
+  assert.equal(readFileSync(path,'utf8'),'first');
+  assert.equal(run('write',{path,content:'second'}).error.code,'ALREADY_EXISTS');
+  assert.equal(run('write',{path,content:'second',overwrite:true}).ok,true);
+  assert.equal(run('read',{path}).content,'second');
+  assert.notEqual(run('read',{path}).version,version,'an overwrite must still change the version');
+  // Creating the parent must never invent a sibling: the fixture directory holds the target only.
+  assert.deepEqual(readdirSync(dir),[basename(path)]);
+}));
+test('a restricted token that cannot create the directory gets DIR_CREATE_FAILED', {skip:!pwsh || process.platform!=='win32'}, (t) => {
+  // The SSH session runs elevated and holds SeRestorePrivilege, so an ACL denial cannot be produced
+  // inside it (measured: even "deny Everyone:F" still allows CreateDirectory). A restricted token
+  // (runas /trustlevel:0x20000) is genuinely refused, so this drives the real helper payload as
+  // that token and reads back what it reported.
+  const dir = mkdtempSync(join(tmpdir(),'deny-'));
+  // The locked directory keeps an owner-only ACL that also blocks its own deletion, so the ACL is
+  // reset from the fixture root first; without this the teardown fails with EPERM and buries the
+  // assertions that actually matter.
+  const cleanup = (root) => {
+    try { spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`& icacls '${root}' /reset /T /C /Q 2>&1 | Out-Null`],{encoding:'utf8'}); } catch {}
+    try { spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`& takeown /f '${root}' /r /d Y 2>&1 | Out-Null`],{encoding:'utf8'}); } catch {}
+    try { rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:200}); } catch {}
+  };
+  const locked = join(dir,'locked');
+  try {
+    mkdirSync(locked);
+    // Only SYSTEM may write: the restricted token inherits nothing and is refused.
+    const acl = spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`& icacls '${locked}' /inheritance:r /grant 'SYSTEM:(OI)(CI)F'`],{encoding:'utf8'});
+    assert.equal(acl.status,0,acl.stderr+acl.stdout);
+    const payloadPath = join(dir,'payload.ps1');
+    writeFileSync(payloadPath, buildOperation('write',{path:join(locked,'sub','f.txt'),content:'x',overwrite:true}));
+    const resultPath = join(dir,'result.txt');
+    const runnerPath = join(dir,'runner.ps1');
+    // Redirection through Start-Process copies bytes, so the payload's UTF-8 output is not
+    // re-encoded on the way to disk (Set-Content re-encoding broke the JSON).
+    writeFileSync(runnerPath,[
+      `$pwsh = (Get-Command pwsh).Source`,
+      `Start-Process -FilePath $pwsh -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File','${payloadPath}') -RedirectStandardOutput '${resultPath}' -WindowStyle Hidden -Wait`
+    ].join('\n'));
+    const pwshPath = spawnSync('pwsh',['-NoLogo','-NoProfile','-Command','(Get-Command pwsh).Source'],{encoding:'utf8'}).stdout.trim();
+    assert.ok(pwshPath,'pwsh must be locatable');
+    const run = spawnSync('runas',['/trustlevel:0x20000',`"${pwshPath}" -NoProfile -ExecutionPolicy Bypass -File "${runnerPath}"`],{encoding:'utf8'});
+    if (run.status !== 0) { t.skip('runas /trustlevel unavailable: '+(run.stderr||'').trim().slice(0,120)); return; }
+    let raw = '';
+    let waited = 0;
+    // Start-Process creates the redirect target before the child writes to it, so existence alone
+    // is not completion: poll until the file holds a parseable record.
+    while (waited < 60000) {
+      if (existsSync(resultPath)) {
+        raw = readFileSync(resultPath,'utf8').trim();
+        if (raw.startsWith('{') && raw.endsWith('}')) break;
+      }
+      spawnSync('pwsh',['-NoLogo','-NoProfile','-Command','Start-Sleep -Milliseconds 200']);
+      waited += 200;
+    }
+    assert.ok(raw,'the restricted run must produce a result');
+    const result = JSON.parse(raw);
+    assert.equal(result.ok,false,'the restricted token cannot write there');
+    assert.equal(result.error.code,'DIR_CREATE_FAILED','a refused directory create must not be IO_ERROR');
+    assert.match(result.error.message,/cannot be created/);
+  } finally { cleanup(dir); }
+});
 test('bounded page reads a multi-megabyte line without returning the tail', {skip:!pwsh}, () => fixture(path => {
   writeFileSync(path,'x'.repeat(8*1024*1024)+'\nend');
   const r=run('readlines',{path,limit:1,maxBytes:128});

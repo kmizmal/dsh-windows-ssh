@@ -87,6 +87,51 @@ public static class DshRemoteFiles {
     }
   }
   static string Temp(string path){return Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)),".dsh-"+Guid.NewGuid().ToString("N")+".tmp");}
+  // Which failures of directory creation deserve their own code, and which are ordinary I/O.
+  //
+  // Only a refusal - permission or policy - is reported as DIR_CREATE_FAILED; a vanished ancestor
+  // is DIR_NOT_FOUND. Anything else (illegal characters, a path component that is already a file,
+  // MAX_PATH overflow) is a real I/O failure and returns null so the caller keeps reporting
+  // IO_ERROR exactly as before.
+  public static string DirFailureCode(Exception e) {
+    if (e is UnauthorizedAccessException || e is System.Security.SecurityException) return "DIR_CREATE_FAILED";
+    if (e is DirectoryNotFoundException) return "DIR_NOT_FOUND";
+    // Frameworks differ: some surface ERROR_ACCESS_DENIED as a plain IOException, so the HRESULT
+    // is checked too rather than trusting the managed type alone.
+    switch (e.HResult) {
+      case unchecked((int)0x80070005): return "DIR_CREATE_FAILED";   // ERROR_ACCESS_DENIED
+      case unchecked((int)0x80070003): return "DIR_NOT_FOUND";       // ERROR_PATH_NOT_FOUND
+    }
+    return null;
+  }
+  // Create the destination's parent directory on demand.
+  //
+  // Staging writes into a temp file beside the target, so a missing parent used to surface as the
+  // framework's own "Could not find a part of the path .../.dsh-<guid>.tmp" and was reported as a
+  // generic IO_ERROR - telling the caller nothing about the real problem. Creating the directory
+  // first (Directory.CreateDirectory is recursive) makes the common case just work, and a refusal
+  // to create it is reported as its own code instead of hiding behind IO_ERROR.
+  //
+  // A directory that already exists is left completely alone: this is a no-op for every normal write.
+  static void EnsureParent(string path) {
+    string dir;
+    try { dir = Path.GetDirectoryName(Path.GetFullPath(path)); }
+    catch (Exception e) {
+      var c = DirFailureCode(e);
+      if (c == null) throw;
+      throw Fail(c, "Destination path cannot be resolved: " + e.Message);
+    }
+    if (String.IsNullOrEmpty(dir) || Directory.Exists(dir)) return;
+    try { Directory.CreateDirectory(dir); }
+    catch (Exception e) {
+      var c = DirFailureCode(e);
+      if (c == null) throw;
+      throw Fail(c, "Destination directory cannot be created: " + e.Message);
+    }
+    // CreateDirectory can return without throwing on some redirected paths while still leaving
+    // nothing behind, so the result - not the absence of an exception - is what is trusted here.
+    if (!Directory.Exists(dir)) throw Fail("DIR_NOT_FOUND", "Destination directory does not exist");
+  }
   static void Commit(string temp,string path,bool overwrite){
     if(File.Exists(path)){if(!overwrite)throw Fail("ALREADY_EXISTS","Explicit overwrite required");File.Replace(temp,path,null);}
     else File.Move(temp,path);
@@ -94,6 +139,8 @@ public static class DshRemoteFiles {
   public static object Write(string path,string content,string encoding,bool bom,bool overwrite) {
     var enc=EncodingFor(encoding);byte[] payload=enc.GetBytes(content);byte[] pre=new byte[0];
     if(bom){if(enc is UTF8Encoding)pre=new byte[]{239,187,191};else pre=enc.CodePage==1201?new byte[]{254,255}:new byte[]{255,254};}
+    // windows_write owns the create-on-demand contract; the other staging callers keep theirs.
+    EnsureParent(path);
     return Put(path,payload,pre,overwrite,null);
   }
   public static object Put(string path,byte[] payload,byte[] pre,bool overwrite,string expectedHash) {
@@ -167,8 +214,10 @@ public static class DshRemoteFiles {
 # Set before the try so the tail can read them even when the request itself throws.
 $streamEnabled = $false
 $streamPath = $null
+$op = $null
 try {
   $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($requestBase64)) | ConvertFrom-Json -AsHashtable
+  $op = $request.operation
   $a = $request.args
   if ($request.operation -eq 'status') {
     $result = @{ ok = $true; hostname = [Environment]::MachineName; powershellVersion = $PSVersionTable.PSVersion.ToString(); platform = [Environment]::OSVersion.ToString() }
@@ -239,7 +288,17 @@ try {
 } catch {
   $message = $_.Exception.Message
   $code = 'IO_ERROR'
+  # An explicit "CODE: message" from the helper always wins, so every existing code keeps its
+  # exact meaning and wording.
   if ($message -match '([A-Z_]+): ([^\r\n]*)') { $code = $Matches[1]; $message = $Matches[2] }
+  elseif ($op -eq 'write') {
+    # Only write classifies by exception type, and only when the helper supplied no code: the
+    # directory passing out of existence between EnsureParent and the write is the one case that
+    # can still arrive as a bare framework exception. GetBaseException() is what reaches the real
+    # type here - PowerShell wraps C# calls in MethodInvocationException. Every other operation
+    # keeps its historical mapping, so nothing outside write changes.
+    if ($_.Exception.GetBaseException() -is [System.IO.DirectoryNotFoundException]) { $code = 'DIR_NOT_FOUND' }
+  }
   if ($_.Exception.ToString() -match 'DecoderFallbackException|EncoderFallbackException') { $code = 'ENCODING' }
   @{ ok = $false; error = @{ code = $code; message = $message } } | ConvertTo-Json -Compress
 }
