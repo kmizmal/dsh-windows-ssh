@@ -4,18 +4,33 @@ import { mkdtemp, writeFile, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getEventListeners } from "node:events";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 
 const config = { host: 'example.invalid', user: 'windows-user', port: 20022 };
 const load = () => import('../lib/transport.mjs');
 const { runPowerShellAttach } = await load();
 
-async function fakeSsh(t, source) {
+async function fakeSsh(t, source, { holdOutput = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'windows-ssh-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = join(dir, 'fake ssh');
+  const path = join(dir, 'fake ssh.cjs');
   await writeFile(path, '#!' + process.execPath + '\n' + source);
-  await chmod(path, 0o700);
+  if (process.platform === 'win32') {
+    // Windows cannot execute a shebang. Only supply the interpreter for this fixture.
+    const { spawn } = childProcess;
+    const hook = t.mock.method(childProcess, 'spawn', (file, args, options) => {
+      if (file !== path) return spawn(file, args, options);
+      const child = spawn(process.execPath, [path, ...args], options);
+      // A Windows grandchild does not keep the same pipe open. Hold unread data instead.
+      if (holdOutput) child.stdout.on('readable', () => {});
+      return child;
+    });
+    syncBuiltinESMExports();
+    t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+  } else {
+    await chmod(path, 0o700);
+  }
   return { ...config, sshBinary: path };
 }
 
@@ -158,7 +173,9 @@ test('abort terminates local SSH and removes the abort listener', async t => {
 
 test('timeout bounds completion when an exited SSH child leaves inherited pipes open', async t => {
   const { runPowerShell } = await load();
-  const cfg = await fakeSsh(t, 'const { spawn } = require("node:child_process"); const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { stdio: ["ignore", 1, 2] }); child.unref();');
+  const cfg = process.platform === 'win32'
+    ? await fakeSsh(t, 'process.stdout.write("held");', { holdOutput: true })
+    : await fakeSsh(t, 'const { spawn } = require("node:child_process"); const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { stdio: ["ignore", 1, 2] }); child.unref();');
   const started = Date.now();
   const result = await runPowerShell(cfg, '', { timeoutMs: 500 });
   assert.equal(result.timedOut, true);
@@ -187,6 +204,13 @@ test('zero timeout override disables a configured timeout', async t => {
 test('ignored SIGTERM is escalated to SIGKILL', async t => {
   const { runPowerShell } = await load();
   const cfg = await fakeSsh(t, 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);');
+  if (process.platform === 'win32') {
+    // Windows forcibly terminates even on SIGTERM; emulate a child ignoring the first signal.
+    t.mock.method(childProcess.ChildProcess.prototype, 'kill', signal => {
+      assert.equal(signal, 'SIGTERM');
+      return true;
+    }, { times: 1 });
+  }
   const result = await runPowerShell(cfg, '', { timeoutMs: 400 });
   assert.equal(result.timedOut, true);
   assert.equal(result.signal, 'SIGKILL');
@@ -300,22 +324,26 @@ test('preamble produces no output and leaves user-visible defaults alone', {skip
   assert.equal(twice.stdout + twice.stderr, '', 'the preamble must be idempotent and silent');
 });
 
-test('attachment channel splits record from bytes by the length header', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-attach-'));
-  const script = join(dir, 'fake-ssh.sh');
-  const write = (body) => writeFile(script, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
-  try {
-    await write(`node -e "const rec=Buffer.from(JSON.stringify({ok:true,bytes:5,sha256:'x'}));const h=Buffer.alloc(4);h.writeUInt32BE(rec.length,0);process.stdout.write(Buffer.concat([h,rec,Buffer.from('HELLO')]))"`);
-    const cfg = { host: 'localhost', user: 'test', port: 22, sshBinary: script, maxOutputBytes: 1024 };
-    const ok = await runPowerShellAttach(cfg, 'ignored', { timeoutMs: 10000 });
-    assert.equal(ok.stdout, '{"ok":true,"bytes":5,"sha256":"x"}');
-    assert.equal(ok.attachment.toString(), 'HELLO');
-    // A header promising more record than arrived must not be read as data.
-    await write(`node -e "const rec=Buffer.from('{\\"ok\\":true}');const h=Buffer.alloc(4);h.writeUInt32BE(rec.length+50,0);process.stdout.write(Buffer.concat([h,rec]))"`);
-    const bad = await runPowerShellAttach(cfg, 'ignored', { timeoutMs: 10000 });
-    assert.equal(bad.stdout, '');
-    assert.equal(bad.attachment, null, 'a short record yields no attachment rather than shifted bytes');
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test('attachment channel splits record from bytes by the length header', async t => {
+  const cfg = await fakeSsh(t, `
+    const rec = Buffer.from(JSON.stringify({ok:true,bytes:5,sha256:'x'}));
+    const h = Buffer.alloc(4);
+    h.writeUInt32BE(rec.length);
+    process.stdout.write(Buffer.concat([h, rec, Buffer.from('HELLO')]));
+  `);
+  const ok = await runPowerShellAttach({ ...cfg, maxOutputBytes: 1024 }, 'ignored', { timeoutMs: 10000 });
+  assert.equal(ok.stdout, '{"ok":true,"bytes":5,"sha256":"x"}');
+  assert.equal(ok.attachment.toString(), 'HELLO');
+});
+
+test('attachment channel rejects a truncated record instead of shifting the payload', async t => {
+  const cfg = await fakeSsh(t, `
+    const rec = Buffer.from('{"ok":true}');
+    const h = Buffer.alloc(4);
+    h.writeUInt32BE(rec.length + 50);
+    process.stdout.write(Buffer.concat([h, rec]));
+  `);
+  const bad = await runPowerShellAttach(cfg, 'ignored', { timeoutMs: 10000 });
+  assert.equal(bad.stdout, '');
+  assert.equal(bad.attachment, null, 'a short record yields no attachment rather than shifted bytes');
 });

@@ -167,19 +167,17 @@ test('a restricted token that cannot create the directory gets DIR_CREATE_FAILED
   // (runas /trustlevel:0x20000) is genuinely refused, so this drives the real helper payload as
   // that token and reads back what it reported.
   const dir = mkdtempSync(join(tmpdir(),'deny-'));
-  // The locked directory keeps an owner-only ACL that also blocks its own deletion, so the ACL is
-  // reset from the fixture root first; without this the teardown fails with EPERM and buries the
-  // assertions that actually matter.
-  const cleanup = (root) => {
-    try { spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`& icacls '${root}' /reset /T /C /Q 2>&1 | Out-Null`],{encoding:'utf8'}); } catch {}
-    try { spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`& takeown /f '${root}' /r /d Y 2>&1 | Out-Null`],{encoding:'utf8'}); } catch {}
-    try { rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:200}); } catch {}
-  };
   const locked = join(dir,'locked');
   try {
     mkdirSync(locked);
-    // Only SYSTEM may write: the restricted token inherits nothing and is refused.
-    const acl = spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`& icacls '${locked}' /inheritance:r /grant 'SYSTEM:(OI)(CI)F'`],{encoding:'utf8'});
+    // Deny only subdirectory creation on this folder; keep inherited access for cleanup.
+    const acl = spawnSync('pwsh',['-NoLogo','-NoProfile','-Command',`
+      $ErrorActionPreference = 'Stop'
+      $acl = Get-Acl -LiteralPath $env:TEST_LOCKED_DIR
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'CreateDirectories', 'Deny'))
+      Set-Acl -LiteralPath $env:TEST_LOCKED_DIR -AclObject $acl
+    `],{encoding:'utf8',env:{...process.env,TEST_LOCKED_DIR:locked}});
     assert.equal(acl.status,0,acl.stderr+acl.stdout);
     const payloadPath = join(dir,'payload.ps1');
     writeFileSync(payloadPath, buildOperation('write',{path:join(locked,'sub','f.txt'),content:'x',overwrite:true}));
@@ -212,7 +210,7 @@ test('a restricted token that cannot create the directory gets DIR_CREATE_FAILED
     assert.equal(result.ok,false,'the restricted token cannot write there');
     assert.equal(result.error.code,'DIR_CREATE_FAILED','a refused directory create must not be IO_ERROR');
     assert.match(result.error.message,/cannot be created/);
-  } finally { cleanup(dir); }
+  } finally { rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200}); }
 });
 test('bounded page reads a multi-megabyte line without returning the tail', {skip:!pwsh}, () => fixture(path => {
   writeFileSync(path,'x'.repeat(8*1024*1024)+'\nend');
