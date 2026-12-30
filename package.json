@@ -12,15 +12,16 @@
     "cordis.patch.yml",
     "lib",
     "docs",
+    "scripts/enable-openssh.ps1",
     "README.md"
   ],
   "engines": {
     "node": ">=24.0.0",
-    "dsh": ">=0.2.1-rc.5 <0.3.0"
+    "dsh": ">=0.2.1-rc.5 <0.3.0 || ^0.3.0-rc.3 || ^0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5",
-    "@deepseek-ai/schemastery": "~3.19.0"
+    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2 || ^0.3.0-rc.3 || ^0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.19.0 || ~3.20.1 || ~3.21.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-tools": {
