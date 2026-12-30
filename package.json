@@ -13,6 +13,7 @@
     "lib",
     "docs",
     "scripts/enable-openssh.ps1",
+    "scripts/check-openssh.ps1",
     "README.md"
   ],
   "engines": {

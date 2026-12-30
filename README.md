@@ -50,7 +50,28 @@ Set-Service -Name sshd -StartupType Automatic
 Start-Service -Name sshd
 ```
 
-两种方式都可以这样检查：
+### 只读自检（启用前后均可运行）
+
+在**目标 Windows** 的 PowerShell 7 中运行[自检脚本](scripts/check-openssh.ps1)。不安装组件、不修改服务或防火墙、不读取密钥，也不发起 SSH 连接。
+
+```powershell
+.\scripts\check-openssh.ps1               # 默认检查本机 TCP 22
+.\scripts\check-openssh.ps1 -Port 2222    # 如果 sshd 改为监听 2222
+.\scripts\check-openssh.ps1 -Json         # 输出 JSON，便于自动化处理
+$LASTEXITCODE
+```
+
+`-Port` 指 **Windows 上 sshd 的实际监听端口**（1–65535），不是 DSH 主机的中转端口。脚本检查当前用户能否找到 `pwsh.exe`、`sshd` 服务和启动类型、监听进程是否属于该服务，以及可能匹配的防火墙入站规则。仅回环监听适合本机转发，但不能用于局域网直连。
+
+| 退出码 | 含义 | 下一步 |
+| --- | --- | --- |
+| `0` | 本机检查通过 | 继续第 2 步验证登录和远端 `PATH`，本机结果不代表网络可达。 |
+| `1` | 有明确故障，如服务未运行、端口未监听或由其他进程占用 | 先按对应项的建议排查，再复查。故障优先于下面两类提示。 |
+| `2` | 需核对，或因权限、模块等原因无法判断 | 结合转发方式检查规则和网络类型；查询失败不等于组件缺失。 |
+
+`-Json` 返回 `port` 和 `checks` 数组，每项含 `id`、`status`（`ok`、`fail`、`warn` 或 `unknown`）、`message` 和 `hint`。防火墙结果仅列候选规则，不计算最终生效策略；遇到阻止规则、未找到匹配规则或放行范围超出专用网络单个私网 IPv4 时会提示核对。分享报告前请隐去路径、地址和规则名。
+
+如需手动核对默认端口和常见规则：
 
 ```powershell
 Get-Command pwsh.exe
@@ -142,7 +163,7 @@ PowerShell 与 Python 通道共用 `pwsh -NoLogo -NoProfile -NonInteractive -Enc
 
 ## 开发与验证
 
-在仓库根目录运行 `npm test`。测试使用本地进程和模拟数据，不连接目标 Windows。部分用例需要 `pwsh`；OpenSSH 启用测试只在 Windows 上运行，用模拟命令替代系统修改。请检查测试结果中的 `skipped`，不要只看退出码。
+在仓库根目录运行 `npm test`。测试使用本地进程和模拟数据，不连接目标 Windows。部分用例需要 `pwsh`；OpenSSH 启用和自检测试只在 Windows 上运行，用模拟命令替代系统管理操作。请检查测试结果中的 `skipped`，不要只看退出码。
 
 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery` 由宿主提供，在[包清单](package.json)中声明为可选同级依赖。直接用普通 Node.js 导入插件时可能找不到这两个包。运行真实宿主集成测试时，将 `DSH_HOST_MODULE_ROOT` 指向一套版本匹配的 DSH 依赖目录，其中需包含 Cordis、工具运行时、应用加载器和原生工具注册表。以 PowerShell 为例：
 
